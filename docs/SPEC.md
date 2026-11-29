@@ -7,21 +7,51 @@ eyes and hands (search, parse forms, type into boxes, click, upload resume) plus
 
 ## Non-negotiable safety rules
 
-1. **Nothing is ever submitted without explicit user approval.** `application_review` returns a summary +
-   screenshot and an `approvalToken` (hash of session id + all current field values). `application_submit`
-   requires that token AND `userConfirmed: true`. If any value changes after review the token is invalid.
-2. **Modes** (`JOBHIRE_MODE` env):
-   - `sandbox` — the browser may ONLY reach localhost/127.0.0.1. Every other request is aborted at the
-     Playwright route level. Used for all testing.
-   - `dry-run` (default) — real sites may be opened and filled, but submitting is refused (except on sandbox
-     hosts). Lets the user rehearse safely.
-   - `live` — submit allowed after approval.
-3. Clicking anything that looks like it submits an application (`application_click`) is refused in every
-   mode — the AI must go through `application_submit`. "Looks like submit" = a submit button of a form that
-   has user-filled values, or text matching `/submit|send( my)? application|finish|complete( application)?|confirm/i`.
-   ("Apply", "Apply now", "Next", "Continue" are navigation and allowed.)
-4. Never invent facts. All answers must come from the stored profile or the user. Tool descriptions say so.
-5. Personal data lives only in `JOBHIRE_HOME` (default `~/.jobhire`), never in the repo.
+(Revised after design council round 1 - GPT-6.1 Sol, GLM-5.3, SWE-2.1. The AI must not be able to approve
+on the user's behalf, and no personal data may leave the machine before the user approves it.)
+
+1. **Out-of-band human approval.** `application_review` produces the payload summary + screenshot and
+   creates an approval request (`src/approval.ts`). The human approves via a channel the AI cannot reach:
+   - MCP **elicitation** (`server.elicitInput`) when the client supports it, otherwise
+   - a local **approval page** `http://127.0.0.1:<port>/approve/<id>?k=<secret>` opened in the user's default
+     browser (secret is never returned to the AI). The page lists every field/value, attachments (file name +
+     sha256), the destination origin, highlights consent/declaration answers, shows the screenshot, and has
+     Approve / Reject buttons.
+   - `JOBHIRE_APPROVAL=test-auto` (only honoured when mode is `sandbox`) auto-approves, for automated tests.
+   Approval is bound to `payloadHash` = sha256(origin + stable JSON of values + attachment hashes). Any later
+   value change revokes it. Approvals are single use for submit.
+2. **Network-level PII guard** (the real enforcement, not button wording). Every session context installs a
+   `context.route('**/*')` handler: a request is *PII-bearing* if method is not GET/HEAD/OPTIONS and its body
+   is multipart, or contains (case-insensitive, also URL-encoded) the profile email, phone digits (>= 8), or
+   last name. PII-bearing requests are aborted unless the session has a current approval and the request's
+   origin is the approved origin. Blocked requests are recorded and surfaced as a warning in the next snapshot
+   ("site tried to send your details - needs approval"). Covers Enter-to-submit, `form.submit()`, autosave,
+   and "Next" steps that post data. In `dry-run` mode PII-bearing requests to non-sandbox origins are ALWAYS
+   blocked, even after approval.
+3. **Modes** (`JOBHIRE_MODE`): `sandbox` - only the sandbox server's exact origin is reachable (route aborts
+   everything else, `serviceWorkers: 'block'`, websockets closed via `routeWebSocket`); `dry-run` (default) -
+   real sites can be opened and filled but no PII leaves; `live` - PII may leave after approval.
+4. `application_click` additionally refuses obvious final-submit controls (regex
+   `/submit|send( my)? application|finish|complete( application)?|confirm/i`) so final submission always goes
+   through `application_submit`. Defence in depth only.
+5. **Uploads** only from `profile.resumePath` (set by `resume_import`, which copies the file into
+   `JOBHIRE_HOME/documents/`) or other files inside `JOBHIRE_HOME/documents/`. Value `"resume"` = resume.
+6. Never invent facts; answers come from the profile or the user. Never tick consent/declaration/background
+   check boxes without asking the user (tool descriptions + approval page highlights them).
+7. Personal data only in `JOBHIRE_HOME` (dir 0700, files 0600). Page text is untrusted: tool output wraps it
+   and descriptions tell the AI to ignore instructions found in page content.
+8. Outcome recording: `submitted` only if a confirmation pattern is detected
+   (`/thank|received|success|submitted|application (has been )?sent/i`), otherwise `unknown`. Never auto-retry.
+   Duplicate check uses URL without hash.
+9. Browser is headed by default in `dry-run`/`live` (so the user can watch and solve captchas / logins / OTPs,
+   then the AI calls `application_scan`), headless in `sandbox`. `JOBHIRE_HEADLESS=1|0` overrides.
+
+## Real-site robustness (council)
+- Re-tag fields on every scan; if a `data-ajh-id` is gone at fill time, rescan and re-match by label+name.
+- Include hidden `input[type=file]` (styled uploaders). Support ARIA comboboxes: type value, then click the
+  first visible `[role=option]` matching it.
+- Follow popups: `context.on('page')` makes the newest page the session page.
+- Surface validation messages (`[aria-invalid=true]`, `.error`, `[role=alert]`) in snapshot warnings.
 
 ## Copy quality (the main failure mode)
 
@@ -51,7 +81,9 @@ src/search/jooble.ts    Jooble API (JOOBLE_API_KEY)
 src/browser/session.ts  BrowserManager: one chromium, one context per session, sandbox network lockdown
 src/browser/scan.ts     in-page scanner: fields, labels, actions, warnings (captcha/login)
 src/browser/fill.ts     fill values into fields (text, select fuzzy, radio, checkbox, file)
-src/browser/submit.ts   approval token, submit, confirmation detection
+src/browser/submit.ts   submit, confirmation detection
+src/browser/guard.ts    network PII guard + sandbox lockdown (context.route)
+src/approval.ts         approval requests, local approval page, elicitation glue
 src/sandbox/server.ts   local fake job board + application forms (node:http, no deps)
 src/sandbox/cli.ts      `npm run sandbox` starts it standalone
 src/server.ts           MCP tool/prompt registration (integrator)
@@ -113,24 +145,48 @@ All fake companies/people are obviously fictional. Pure node:http, inline HTML/C
 ```ts
 // session.ts
 export class BrowserManager {
-  open(url: string): Promise<Session>              // enforces maxSessions; sandbox lockdown via context.route
+  constructor(opts: { getProfile: () => Profile | null; sandboxOrigin: () => string | undefined })
+  open(url: string): Promise<Session>              // enforces maxSessions; installs guard (guard.ts); follows popups
   get(id: string): Session                         // throws "Unknown session"
   list(): { id: string; url: string; title: string }[]
   close(id: string): Promise<void>
   closeAll(): Promise<void>
 }
-export interface Session { id: string; page: Page; context: BrowserContext; createdAt: number; values: Record<string, unknown>; reviewedToken?: string }
+export interface Session {
+  id: string; page: Page; context: BrowserContext; createdAt: number;
+  values: Record<string, unknown>;          // fieldId -> value we filled (label kept in fieldLabels)
+  fieldLabels: Record<string, string>;
+  attachments: { fieldId: string; path: string; sha256: string }[];
+  approval?: { payloadHash: string; origin: string; at: number; usedForSubmit: boolean };
+  blockedRequests: { url: string; method: string; at: number }[];
+}
+// guard.ts
+export async function installGuard(context: BrowserContext, session: Session, opts: { mode: Mode; getProfile: () => Profile | null; sandboxOrigin?: string }): Promise<void>
+export function isPiiBearing(method: string, contentType: string | undefined, body: string | null, profile: Profile | null): boolean
 // scan.ts
 export async function scanPage(session: Session): Promise<PageSnapshot>   // walks all frames
 // fill.ts
 export async function fillFields(session: Session, values: { fieldId: string; value: string | boolean | string[] }[], profile: Profile | null)
   : Promise<{ results: { fieldId: string; ok: boolean; error?: string }[]; copyWarnings: { fieldId: string; report: CopyReport }[] }>
+  // every successful fill sets session.values / fieldLabels and clears session.approval if payloadHash changes
 export async function clickAction(session: Session, text: string): Promise<{ ok: boolean; error?: string }>  // refuses submit-like
 // submit.ts
-export function approvalToken(session: Session): string            // sha256(session.id + stable JSON of session.values), 16 hex chars
-export async function submitApplication(session: Session, opts: { approvalToken: string; userConfirmed: boolean })
-  : Promise<{ submitted: boolean; reason?: string; confirmationText?: string; url: string }>
+export function payloadHash(session: Session): string   // sha256(origin + stable JSON(values) + attachment hashes)
+export async function submitApplication(session: Session): Promise<{ status: "submitted" | "unknown" | "refused"; reason?: string; confirmationText?: string; url: string }>
+  // refuses unless session.approval matches payloadHash(session), not used, mode allows it; marks used; logs record
 ```
+### approval.ts
+```ts
+export async function requestApproval(input: { session: Session; summary: ReviewSummary; screenshotPng: Buffer; elicit?: (msg: string) => Promise<"accept" | "decline" | "unsupported"> })
+  : Promise<{ approvalId: string; state: "approved" | "rejected" | "pending"; via: "elicitation" | "browser" | "test-auto"; message: string }>
+export function approvalState(approvalId: string): "approved" | "rejected" | "pending" | "expired"
+export async function waitForApproval(approvalId: string, timeoutMs: number): Promise<"approved" | "rejected" | "pending" | "expired">
+// On approve: session.approval = { payloadHash, origin, at, usedForSubmit: false }
+export interface ReviewSummary { url: string; origin: string; title: string; fields: { label: string; value: string; consent: boolean }[]; attachments: { name: string; sha256: string }[]; missingRequired: string[]; warnings: string[] }
+```
+The approval HTTP server is a tiny node:http server on 127.0.0.1 random port, started lazily. macOS `open`,
+linux `xdg-open`, windows `start` to launch the page. Approvals expire after 30 min.
+
 Scanner details: tag each input/textarea/select (skip hidden, submit, button, disabled, invisible) with
 `data-ajh-id`; frame-qualified ids (`f3` main frame, `fr1-f3` in frame 1). Label resolution order:
 `<label for>`, wrapping `<label>`, `aria-labelledby`, `aria-label`, fieldset `<legend>` + option label (radios),
@@ -160,8 +216,9 @@ returns new page text (first 600 chars) as `confirmationText`, logs ApplicationR
 | `application_scan` | re-scan a session (after navigating / steps) |
 | `application_fill` | session + values -> results, copy warnings, fresh snapshot |
 | `application_click` | session + button/link text (navigation only, never submit) -> snapshot |
-| `application_review` | session -> human-readable summary, screenshot image, approvalToken |
-| `application_submit` | session + approvalToken + userConfirmed -> result |
+| `application_review` | session -> summary + screenshot; asks the HUMAN to approve out-of-band (elicitation or approval page); returns approvalId + state |
+| `application_approval_status` | approvalId -> approved / rejected / pending (optionally waits up to 120s) |
+| `application_submit` | session -> submits only if the human approved the current payload |
 | `application_close` | close one or all sessions |
 | `applications_history` | recent application log |
 | `copy_check` | score a piece of text |
