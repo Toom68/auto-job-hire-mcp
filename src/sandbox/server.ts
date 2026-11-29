@@ -159,12 +159,17 @@ function listingFor(job: SandboxJob, base: string): JobListing {
   };
 }
 
+const STOP_WORDS = new Set(["job", "jobs", "and", "the", "for", "near", "work", "part", "time", "casual", "or", "in"]);
+const tokens = (text: string) => text.toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length >= 3 && !STOP_WORDS.has(t));
+
 function filteredJobs(search: URLSearchParams, base: string): JobListing[] {
-  const q = (search.get("q") || "").trim().toLowerCase();
+  const q = tokens(search.get("q") || "");
   const location = (search.get("location") || "").trim().toLowerCase();
+  const area = tokens(location).filter((t) => !["north", "south", "east", "west", "central"].includes(t));
   return jobs
-    .filter((job) => !q || [job.title, job.company, job.snippet].some((text) => text.toLowerCase().includes(q)))
-    .filter((job) => !location || job.location.toLowerCase().includes(location))
+    .filter((job) => !q.length || q.some((t) => [job.title, job.company, job.snippet, job.description].some((text) => text.toLowerCase().includes(t))))
+    .filter((job) => !area.length || area.some((t) => job.location.toLowerCase().includes(t)))
+    .sort((a, b) => Number(b.location.toLowerCase().includes(location)) - Number(a.location.toLowerCase().includes(location)))
     .map((job) => listingFor(job, base));
 }
 
