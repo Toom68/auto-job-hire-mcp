@@ -46,10 +46,13 @@ function unavailableSource(provider: SearchProvider): SourceResult {
   return { name: provider.name, ok: false, count: 0, error: `${reason} ${WEB_SEARCH_HINT}` };
 }
 
+const TRACKING_PARAM = /^(utm_.*|ref|refid|source|src|from|trk|tk|gclid|fbclid)$/i;
+
 function normaliseUrl(raw: string): string {
   try {
     const url = new URL(raw);
     url.hash = "";
+    for (const key of [...url.searchParams.keys()]) if (TRACKING_PARAM.test(key)) url.searchParams.delete(key);
     return url.toString().replace(/\/+$/, "");
   } catch {
     return raw.split("#", 1)[0].trim().replace(/\/+$/, "");
