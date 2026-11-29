@@ -7,10 +7,10 @@ import { checkCopy } from "../copycheck.js";
 import { documentsDir } from "../store.js";
 import type { Session } from "./session.js";
 import { scanPage } from "./scan.js";
-import { payloadHash } from "./submit.js";
 
 const UPLOAD_ERROR = "Uploads are limited to your imported resume / files in JOBHIRE_HOME/documents";
 const SUBMIT_TEXT_RE = /submit|send( my)? application|finish|complete( application)?|confirm/i;
+const NAV_TEXT_RE = /^(next|continue|back|previous|proceed|save( and|&)? (continue|next)|next step)\b/i;
 const TEXT_TYPES = new Set<FieldType>(["text", "textarea", "email", "tel", "number", "date"]);
 
 interface MemberInfo {
@@ -235,6 +235,7 @@ export async function fillFields(
   values: { fieldId: string; value: string | boolean | string[] }[],
   profile: Profile | null,
 ): Promise<{ results: { fieldId: string; ok: boolean; error?: string }[]; copyWarnings: { fieldId: string; report: CopyReport }[] }> {
+  delete session.approval;
   const results: { fieldId: string; ok: boolean; error?: string }[] = [];
   const copyWarnings: { fieldId: string; report: CopyReport }[] = [];
 
@@ -258,7 +259,6 @@ export async function fillFields(
     }
   }
 
-  if (session.approval && session.approval.payloadHash !== payloadHash(session)) delete session.approval;
   return { results, copyWarnings };
 }
 
@@ -282,7 +282,7 @@ async function findClickable(session: Session, wanted: string, partial: boolean)
       const meta = await locator
         .evaluate((el, filledIds) => {
           const text = ((el instanceof HTMLInputElement ? el.value || el.getAttribute("aria-label") || el.textContent : el.textContent) ?? "").replace(/\s+/g, " ").trim();
-          const submitControl = (el instanceof HTMLInputElement || el instanceof HTMLButtonElement) && el.type === "submit";
+          const submitControl = (el instanceof HTMLInputElement && el.type === "submit") || (el instanceof HTMLButtonElement && el.getAttribute("type")?.toLowerCase() === "submit");
           const form = el.closest("form");
           const formHasFilled = Boolean(
             form && Array.from(form.querySelectorAll("[data-ajh-id]")).some((field) => filledIds.includes(field.getAttribute("data-ajh-id") || "")),
@@ -335,7 +335,7 @@ export async function clickAction(session: Session, text: string): Promise<{ ok:
   if (!text.trim()) return { ok: false, error: "Button/link text is empty" };
   const target = (await findClickable(session, text, false)) ?? (await findClickable(session, text, true));
   if (!target) return { ok: false, error: `No visible button or link matching "${text}"` };
-  if (SUBMIT_TEXT_RE.test(target.text) || (target.submitControl && target.formHasFilled)) {
+  if (SUBMIT_TEXT_RE.test(target.text) || (target.submitControl && target.formHasFilled && !NAV_TEXT_RE.test(target.text))) {
     return { ok: false, error: "That looks like the final submit button. Use application_review then application_submit." };
   }
   try {

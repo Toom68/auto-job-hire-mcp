@@ -2,13 +2,16 @@ import type { ClickTarget, FormField, PageSnapshot } from "../types.js";
 import type { Session } from "./session.js";
 
 interface FrameScanResult {
+  seq: number;
   fields: FormField[];
   actions: ClickTarget[];
   warnings: string[];
   text: string;
 }
 
-function scanInPage(args: { prefix: string; filledIds: string[] }): FrameScanResult {
+function scanInPage(args: { prefix: string; filledIds: string[]; seqStart: number }): FrameScanResult {
+  const w = window as unknown as { __ajhSeq?: number };
+  w.__ajhSeq = Math.max(w.__ajhSeq ?? 0, args.seqStart);
   const h = {
     clean(s: string | null | undefined) {
       return (s ?? "").replace(/\s+/g, " ").trim();
@@ -144,9 +147,11 @@ function scanInPage(args: { prefix: string; filledIds: string[] }): FrameScanRes
   }
 
   const fields: FormField[] = [];
-  let counter = 0;
   for (const group of ordered) {
-    const id = `${args.prefix}f${++counter}`;
+    type Tagged = HTMLElement & { __ajhId?: string };
+    const known = group.map((el) => (el as Tagged).__ajhId).find(Boolean);
+    const id = known ?? `${args.prefix}f${(w.__ajhSeq = (w.__ajhSeq ?? 0) + 1)}`;
+    group.forEach((el) => ((el as Tagged).__ajhId = id));
     const eligible = group.filter((el) => {
       if (el.matches(":disabled")) return false;
       return el instanceof HTMLInputElement && el.type === "file" ? true : h.visible(el);
@@ -210,7 +215,7 @@ function scanInPage(args: { prefix: string; filledIds: string[] }): FrameScanRes
     const text = h.clean(rawText);
     if (!text || text.length > 40 || seenActions.has(text.toLowerCase())) continue;
     seenActions.add(text.toLowerCase());
-    const submitControl = (el instanceof HTMLInputElement || el instanceof HTMLButtonElement) && el.type === "submit";
+    const submitControl = (el instanceof HTMLInputElement && el.type === "submit") || (el instanceof HTMLButtonElement && el.getAttribute("type")?.toLowerCase() === "submit");
     const form = el.closest("form");
     const formHasFilled = Boolean(
       form && Array.from(form.querySelectorAll("[data-ajh-id]")).some((field) => args.filledIds.includes(field.getAttribute("data-ajh-id") || "")),
@@ -218,7 +223,7 @@ function scanInPage(args: { prefix: string; filledIds: string[] }): FrameScanRes
     actions.push({
       text,
       kind: el instanceof HTMLAnchorElement ? "link" : "button",
-      submitsApplication: /submit|send( my)? application|finish|complete( application)?|confirm/i.test(text) || Boolean(submitControl && formHasFilled),
+      submitsApplication: /submit|send( my)? application|finish|complete( application)?|confirm/i.test(text) || Boolean(submitControl && formHasFilled && !/^(next|continue|back|previous|proceed|save( and|&)? (continue|next)|next step)\b/i.test(text)),
     });
     if (actions.length >= 25) break;
   }
@@ -244,7 +249,7 @@ function scanInPage(args: { prefix: string; filledIds: string[] }): FrameScanRes
     warnings.push("page says you may have already applied");
   }
 
-  return { fields, actions, warnings, text: bodyText };
+  return { seq: w.__ajhSeq ?? 0, fields, actions, warnings, text: bodyText };
 }
 
 const reportedBlocked = new WeakMap<Session, WeakSet<object>>();
@@ -266,7 +271,8 @@ export async function scanPage(session: Session): Promise<PageSnapshot> {
     const prefix = i === 0 ? "" : `fr${i}-`;
     let result: FrameScanResult;
     try {
-      result = await frames[i]!.evaluate(scanInPage, { prefix, filledIds });
+      result = await frames[i]!.evaluate(scanInPage, { prefix, filledIds, seqStart: session.idSeq ?? 0 });
+      session.idSeq = Math.max(session.idSeq ?? 0, result.seq);
     } catch {
       continue;
     }

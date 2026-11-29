@@ -11,11 +11,12 @@ export interface Session {
   values: Record<string, unknown>;
   fieldLabels: Record<string, string>;
   attachments: { fieldId: string; path: string; sha256: string }[];
-  approval?: { payloadHash: string; origin: string; at: number; usedForSubmit: boolean };
+  approval?: { payloadHash: string; origin: string; allowedOrigins?: string[]; at: number; usedForSubmit: boolean };
   blockedRequests: { url: string; method: string; at: number }[];
   lastSnapshot?: PageSnapshot;
   sandboxOrigin?: string;
   startUrl?: string;
+  idSeq?: number;
 }
 
 function launchHeadless(): boolean {
@@ -25,22 +26,34 @@ function launchHeadless(): boolean {
 }
 
 export class BrowserManager {
-  private browser?: Browser;
+  private browser?: Promise<Browser>;
+  private pending = 0;
   private sessions = new Map<string, Session>();
   private nextId = 0;
 
   constructor(private opts: { getProfile: () => Profile | null; sandboxOrigin: () => string | undefined }) {}
 
   private async getBrowser(): Promise<Browser> {
-    if (!this.browser || !this.browser.isConnected()) {
-      this.browser = await chromium.launch({ headless: launchHeadless() });
-    }
+    const current = this.browser && (await this.browser.catch(() => undefined));
+    if (current?.isConnected()) return current;
+    this.browser = chromium.launch({ headless: launchHeadless() });
+    this.browser.catch(() => (this.browser = undefined));
     return this.browser;
   }
 
   async open(url: string): Promise<Session> {
     const cfg = getConfig();
-    if (this.sessions.size >= cfg.maxSessions) throw new Error(`Maximum sessions open (${cfg.maxSessions})`);
+    if (!/^https?:$/.test(new URL(url).protocol)) throw new Error("Only http(s) URLs can be opened");
+    if (this.sessions.size + this.pending >= cfg.maxSessions) throw new Error(`Maximum sessions open (${cfg.maxSessions}) - close some with application_close`);
+    this.pending++;
+    try {
+      return await this.openSession(url, cfg);
+    } finally {
+      this.pending--;
+    }
+  }
+
+  private async openSession(url: string, cfg: ReturnType<typeof getConfig>): Promise<Session> {
     const browser = await this.getBrowser();
     const context = await browser.newContext({
       serviceWorkers: "block",
@@ -107,9 +120,8 @@ export class BrowserManager {
     const sessions = [...this.sessions.values()];
     this.sessions.clear();
     await Promise.all(sessions.map((s) => s.context.close().catch(() => {})));
-    if (this.browser) {
-      await this.browser.close().catch(() => {});
-      this.browser = undefined;
-    }
+    const browser = this.browser;
+    this.browser = undefined;
+    if (browser) await (await browser.catch(() => undefined))?.close().catch(() => {});
   }
 }

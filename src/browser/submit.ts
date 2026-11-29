@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Frame, Locator, Page } from "playwright";
 import { getConfig, isSandboxUrl } from "../config.js";
 import { alreadyApplied, logApplication } from "../store.js";
+import { APPROVAL_TTL_MS } from "./guard.js";
 import type { ApplicationRecord } from "../types.js";
 import type { Session } from "./session.js";
 
@@ -19,8 +20,10 @@ function stable(value: unknown): unknown {
 }
 
 export function payloadHash(session: Session): string {
+  const u = new URL(session.page.url());
   const payload = {
-    origin: new URL(session.page.url()).origin,
+    origin: u.origin,
+    path: u.pathname,
     values: stable(session.values),
     att: session.attachments.map((a) => `${a.fieldId}:${a.sha256}`).sort(),
   };
@@ -137,10 +140,16 @@ export async function submitApplication(session: Session): Promise<{
   const startUrl = session.startUrl ?? url;
   if (alreadyApplied(url) || alreadyApplied(startUrl)) return refuse("Already applied to this job");
 
+  if (Date.now() - session.approval.at > APPROVAL_TTL_MS) return refuse("Approval expired - review again");
+  const approval = session.approval;
+  approval.usedForSubmit = true;
   const frame = preferredFrame(session);
   const control = await findSubmitControl(frame);
-  if (!control) return refuse("Could not find a submit control");
-  session.approval.usedForSubmit = true;
+  if (!control) {
+    approval.usedForSubmit = false;
+    return refuse("Could not find a submit control");
+  }
+  const blockedBefore = session.blockedRequests.length;
   const title = await session.page.title().catch(() => "");
 
   let clickError: string | undefined;
@@ -154,7 +163,17 @@ export async function submitApplication(session: Session): Promise<{
     [frame, ...session.page.frames().filter((f) => f !== frame)].map((f) => f.evaluate(() => document.body?.innerText ?? "").catch(() => "")),
   );
   const confirmationText = texts.map((t) => t.replace(/\s+/g, " ").trim()).filter(Boolean).join("\n").slice(0, 600);
-  const status = !clickError && /thank|received|success|submitted|application (has been )?sent/i.test(confirmationText) ? "submitted" : "unknown";
+  const blocked = session.blockedRequests.slice(blockedBefore);
+  if (blocked.length) {
+    const where = [...new Set(blocked.map((b) => b.url.split("/").slice(0, 3).join("/")))].join(", ");
+    clickError = `The page tried to send your details to ${where}, which you did not approve, so it was blocked. Run application_review again to approve that destination.`;
+    approval.usedForSubmit = false;
+  }
+  const status = blocked.length
+    ? ("refused" as const)
+    : !clickError && /thank|received|success|submitted|application (has been )?sent/i.test(confirmationText)
+      ? ("submitted" as const)
+      : ("unknown" as const);
   const finalUrl = session.page.url();
   const values: Record<string, unknown> = {};
   for (const [fieldId, value] of Object.entries(session.values)) values[session.fieldLabels[fieldId] || fieldId] = value;

@@ -8,6 +8,7 @@ import { payloadHash } from "./browser/submit.js";
 export interface ReviewSummary {
   url: string;
   origin: string;
+  allowedOrigins: string[];
   title: string;
   fields: { label: string; value: string; consent: boolean }[];
   attachments: { name: string; sha256: string }[];
@@ -53,6 +54,7 @@ function escapeHtml(value: unknown): string {
 function elicitationMessage(summary: ReviewSummary, origin: string): string {
   const lines = [
     `Destination: ${origin}`,
+    ...(summary.allowedOrigins?.filter((o) => o !== origin).length ? [`Also sends to: ${summary.allowedOrigins.filter((o) => o !== origin).join(", ")}`] : []),
     `Title: ${summary.title}`,
     "",
     "Fields:",
@@ -73,7 +75,20 @@ function elicitationMessage(summary: ReviewSummary, origin: string): string {
   return lines.join("\n");
 }
 
+function otherOrigins(request: ApprovalRequest): string[] {
+  return (request.summary.allowedOrigins ?? []).filter((o) => o !== request.origin);
+}
+
+function prune(): void {
+  for (const [id, request] of approvals) if (Date.now() - request.createdAt > 2 * EXPIRES_AFTER_MS) approvals.delete(id);
+}
+
+export function forgetSession(session: Session): void {
+  for (const [id, request] of approvals) if (request.session === session) approvals.delete(id);
+}
+
 function approveNow(request: ApprovalRequest): boolean {
+  if (request.state !== "pending" || expired(request)) return false;
   if (payloadHash(request.session) !== request.payloadHash) {
     request.state = "rejected";
     request.message = "Application changed after review";
@@ -83,6 +98,7 @@ function approveNow(request: ApprovalRequest): boolean {
   request.session.approval = {
     payloadHash: request.payloadHash,
     origin: request.origin,
+    allowedOrigins: [...new Set([request.origin, ...(request.summary.allowedOrigins ?? [])])],
     at: Date.now(),
     usedForSubmit: false,
   };
@@ -100,6 +116,8 @@ export async function requestApproval(input: {
   via: "elicitation" | "browser" | "test-auto";
   message: string;
 }> {
+  prune();
+  for (const other of approvals.values()) if (other.session === input.session && other.state === "pending") other.state = "rejected";
   const id = randomBytes(4).toString("hex");
   const request: ApprovalRequest = {
     id,
@@ -240,12 +258,16 @@ async function handleDecision(req: IncomingMessage, res: ServerResponse, request
     return sendHtml(res, 400, simplePage("Bad request", "Missing or invalid decision"));
   }
 
+  if (request.state !== "pending") {
+    return sendHtml(res, 409, simplePage("Already decided", `This request was already ${request.state}.`));
+  }
   if (decision === "approve" && approveNow(request)) {
     return sendHtml(res, 200, simplePage("Approved - you can close this tab", "Approved - you can close this tab"));
   }
   if (decision === "reject") {
     request.state = "rejected";
     request.message = "Rejected by the user.";
+    if (request.session.approval?.payloadHash === request.payloadHash) delete request.session.approval;
   }
   const detail = request.message === "Application changed after review" ? ` ${request.message}.` : "";
   return sendHtml(res, 200, simplePage("Rejected", `Rejected.${detail}`));
@@ -295,6 +317,7 @@ function renderApprovalPage(request: ApprovalRequest): string {
   <h1>Approve job application?</h1>
   <div class="card">
     <p><strong>Destination:</strong> ${escapeHtml(request.origin)}</p>
+    ${otherOrigins(request).length ? `<p><strong>Also sends to:</strong> ${otherOrigins(request).map(escapeHtml).join(", ")}</p>` : ""}
     <p><strong>Page:</strong> ${escapeHtml(summary.title)}</p>
   </div>
   <section>

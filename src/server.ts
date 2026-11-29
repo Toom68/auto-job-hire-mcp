@@ -11,7 +11,7 @@ import { BrowserManager, type Session } from "./browser/session.js";
 import { scanPage } from "./browser/scan.js";
 import { fillFields, clickAction } from "./browser/fill.js";
 import { submitApplication } from "./browser/submit.js";
-import { requestApproval, waitForApproval, approvalState, type ReviewSummary } from "./approval.js";
+import { requestApproval, waitForApproval, approvalState, forgetSession, type ReviewSummary } from "./approval.js";
 
 let pendingResume: Partial<Profile> | undefined;
 
@@ -63,7 +63,40 @@ export function formatSnapshot(s: PageSnapshot, maxText = 2500): string {
   return lines.join("\n");
 }
 
-function buildSummary(session: Session, snap: PageSnapshot): ReviewSummary {
+async function destinationOrigins(session: Session): Promise<string[]> {
+  const frames = session.page.frames();
+  const indexes = new Set(Object.keys(session.values).map((id) => Number(/^fr(\d+)-/.exec(id)?.[1] ?? 0)));
+  const origins = new Set<string>();
+  for (const i of indexes) {
+    const frame = frames[i];
+    if (!frame) continue;
+    const found = await frame
+      .evaluate(() => [location.href, ...Array.from(document.forms).map((f) => f.action).filter(Boolean)])
+      .catch(() => [frame.url()]);
+    for (const u of found) {
+      try {
+        const o = new URL(u).origin;
+        if (o.startsWith("http")) origins.add(o);
+      } catch {}
+    }
+  }
+  return [...origins];
+}
+
+function valueMismatches(session: Session, snap: PageSnapshot): string[] {
+  const out: string[] = [];
+  for (const f of snap.fields) {
+    if (!(f.id in session.values) || f.type === "file") continue;
+    const want = session.values[f.id];
+    const norm = (v: unknown) => (Array.isArray(v) ? [...v].map(String).sort().join("|") : String(v ?? "")).trim().toLowerCase();
+    const [w, have] = f.type === "tel" ? [String(want).replace(/\D/g, ""), String(f.value ?? "").replace(/\D/g, "")] : [norm(want), norm(f.value)];
+    const fuzzy = (f.type === "select" || f.type === "radio") && Boolean(have) && (have.includes(w) || w.includes(have));
+    if (w !== have && !fuzzy && !Array.isArray(want)) out.push(`"${f.label}" now shows "${fmtValue(f.value)}" but "${fmtValue(want)}" was entered - the page changed it`);
+  }
+  return out;
+}
+
+async function buildSummary(session: Session, snap: PageSnapshot): Promise<ReviewSummary> {
   const url = session.page.url();
   const fields = Object.entries(session.values).map(([id, v]) => {
     const label = session.fieldLabels[id] || id;
@@ -72,11 +105,12 @@ function buildSummary(session: Session, snap: PageSnapshot): ReviewSummary {
   return {
     url,
     origin: new URL(url).origin,
+    allowedOrigins: await destinationOrigins(session),
     title: snap.title,
     fields,
     attachments: session.attachments.map((a) => ({ name: a.path.split(/[\\/]/).pop() || a.path, sha256: a.sha256 })),
     missingRequired: snap.missingRequired,
-    warnings: snap.warnings,
+    warnings: [...snap.warnings, ...valueMismatches(session, snap)],
   };
 }
 
@@ -331,7 +365,7 @@ export function createServer(): McpServer {
       try {
         const session = manager.get(id);
         const snap = await scanPage(session);
-        const summary = buildSummary(session, snap);
+        const summary = await buildSummary(session, snap);
         if (!summary.fields.length) return fail("Nothing has been filled in yet.");
         const png = await session.page.screenshot({ fullPage: true });
         const channel = process.env.JOBHIRE_APPROVAL || "browser";
@@ -360,7 +394,7 @@ export function createServer(): McpServer {
           `state: ${res.state} (via ${res.via})`,
           res.message,
           "",
-          `Destination: ${summary.origin}`,
+          `Destination: ${summary.allowedOrigins.join(", ") || summary.origin}`,
           ...summary.fields.map((f) => `${f.consent ? "[CONSENT] " : ""}${f.label}: ${f.value}`),
           ...summary.attachments.map((a) => `Attachment: ${a.name}`),
         ];
@@ -421,8 +455,13 @@ export function createServer(): McpServer {
     "application_close",
     { description: "Close one application session, or all of them.", inputSchema: { session: z.string().optional(), all: z.boolean().optional() } },
     async ({ session, all }) => {
-      if (all || !session) await manager.closeAll();
-      else await manager.close(session);
+      if (all || !session) {
+        for (const s of manager.list()) forgetSession(manager.get(s.id));
+        await manager.closeAll();
+      } else {
+        forgetSession(manager.get(session));
+        await manager.close(session);
+      }
       return text("Closed.");
     },
   );

@@ -14,52 +14,69 @@ function specialUrl(url: string): boolean {
   return /^(?:data|blob|about):/i.test(url);
 }
 
+export const APPROVAL_TTL_MS = 30 * 60 * 1000;
+
 function decodedVariants(body: string): string[] {
-  const plusAsSpace = body.replace(/\+/g, " ");
-  try {
-    return [body, decodeURIComponent(plusAsSpace)];
-  } catch {
-    return [body, plusAsSpace];
+  const out = [body];
+  let cur = body;
+  for (let i = 0; i < 3; i++) {
+    let next = cur.replace(/\+/g, " ");
+    try {
+      next = decodeURIComponent(next);
+    } catch {}
+    if (next === cur) break;
+    out.push(next);
+    cur = next;
   }
+  return out;
 }
 
-function urlCarriesPii(url: string, profile: Profile | null): boolean {
-  if (!profile) return false;
-  let query = "";
-  try {
-    query = new URL(url).search;
-  } catch {
-    return false;
+/** Strings that identify the applicant: profile contact details plus free-text values the AI typed into forms. */
+function secretsFor(profile: Profile | null, filled: unknown[] = []): { texts: string[]; digits?: string } {
+  const texts = new Set<string>();
+  if (profile?.email?.trim()) texts.add(profile.email.trim().toLowerCase());
+  if (profile?.lastName && profile.lastName.trim().length >= 3) texts.add(profile.lastName.trim().toLowerCase());
+  if (profile?.address && profile.address.trim().length >= 6) texts.add(profile.address.trim().toLowerCase());
+  for (const v of filled) {
+    if (typeof v === "string" && v.trim().length >= 6 && /[a-z]/i.test(v) && v !== "resume") texts.add(v.trim().toLowerCase());
   }
-  if (!query) return false;
-  const variants = decodedVariants(query);
-  const email = profile.email.trim().toLowerCase();
-  if (email && variants.some((v) => v.toLowerCase().includes(email))) return true;
-  const digits = profile.phone.replace(/\D/g, "");
-  return digits.length >= 8 && variants.some((v) => v.replace(/\D/g, "").includes(digits.slice(-8)));
+  const digits = profile?.phone?.replace(/\D/g, "");
+  return { texts: [...texts], digits: digits && digits.length >= 8 ? digits.slice(-8) : undefined };
 }
 
-export function isPiiBearing(method: string, contentType: string | undefined, body: string | null, profile: Profile | null, url?: string): boolean {
-  if (url && urlCarriesPii(url, profile)) return true;
+function containsSecret(raw: string, secrets: { texts: string[]; digits?: string }): boolean {
+  const variants = decodedVariants(raw);
+  const lower = variants.map((v) => v.toLowerCase());
+  if (secrets.texts.some((t) => lower.some((v) => v.includes(t)))) return true;
+  return Boolean(secrets.digits && variants.some((v) => v.replace(/\D/g, "").includes(secrets.digits!)));
+}
+
+export function isPiiBearing(
+  method: string,
+  contentType: string | undefined,
+  body: string | null,
+  profile: Profile | null,
+  url?: string,
+  filledValues?: unknown[],
+): boolean {
+  if (url) {
+    try {
+      if (containsSecret(new URL(url).search, secretsFor(profile))) return true;
+    } catch {}
+  }
+  const secrets = secretsFor(profile, filledValues);
   const m = method.toUpperCase();
   if (m === "GET" || m === "HEAD" || m === "OPTIONS") return false;
   if (contentType?.toLowerCase().includes("multipart/")) return true;
-  if (!body || !profile) return false;
+  return Boolean(body && containsSecret(body, secrets));
+}
 
-  const variants = decodedVariants(body);
-  const lower = variants.map((v) => v.toLowerCase());
-  const email = profile.email.trim().toLowerCase();
-  if (email && lower.some((v) => v.includes(email))) return true;
-
-  const lastName = profile.lastName.trim().toLowerCase();
-  if (lastName.length >= 3 && lower.some((v) => v.includes(lastName))) return true;
-
-  const profileDigits = profile.phone.replace(/\D/g, "");
-  if (profileDigits.length >= 8) {
-    const wanted = profileDigits.slice(-8);
-    if (variants.some((v) => v.replace(/\D/g, "").includes(wanted))) return true;
-  }
-  return false;
+/** True if the session holds a live approval covering requests to `origin`. */
+export function approvalCovers(session: Session, origin: string | undefined, mode: Mode, sandboxOrigin?: string): boolean {
+  const a = session.approval;
+  if (!a || !origin || Date.now() - a.at > APPROVAL_TTL_MS) return false;
+  const allowed = new Set([a.origin, ...(a.allowedOrigins ?? [])]);
+  return allowed.has(origin) && (mode === "live" || (sandboxOrigin !== undefined && origin === sandboxOrigin));
 }
 
 function websocketOrigin(url: string): string | undefined {
@@ -88,18 +105,11 @@ export async function installGuard(
     }
 
     const headers = request.headers();
-    const pii = isPiiBearing(request.method(), headers["content-type"], request.postData(), opts.getProfile(), url);
-    if (pii) {
-      const approved = Boolean(
-        session.approval &&
-          origin === session.approval.origin &&
-          (opts.mode === "live" || (opts.sandboxOrigin !== undefined && origin === opts.sandboxOrigin)),
-      );
-      if (!approved) {
-        session.blockedRequests.push({ url, method: request.method(), at: Date.now() });
-        await route.abort();
-        return;
-      }
+    const pii = isPiiBearing(request.method(), headers["content-type"], request.postData(), opts.getProfile(), url, Object.values(session.values));
+    if (pii && !approvalCovers(session, origin, opts.mode, opts.sandboxOrigin)) {
+      session.blockedRequests.push({ url, method: request.method(), at: Date.now() });
+      await route.abort();
+      return;
     }
     await route.continue();
   });
@@ -110,11 +120,15 @@ export async function installGuard(
       void ws.close();
       return;
     }
+    if (isPiiBearing("GET", undefined, null, opts.getProfile(), ws.url(), Object.values(session.values)) && !approvalCovers(session, origin, opts.mode, opts.sandboxOrigin)) {
+      session.blockedRequests.push({ url: ws.url(), method: "WEBSOCKET", at: Date.now() });
+      void ws.close();
+      return;
+    }
     const server = ws.connectToServer();
     ws.onMessage((message) => {
       const body = typeof message === "string" ? message : message.toString("utf8");
-      const allowed = session.approval && origin === session.approval.origin && (opts.mode === "live" || origin === opts.sandboxOrigin);
-      if (!allowed && isPiiBearing("POST", undefined, body, opts.getProfile())) {
+      if (!approvalCovers(session, origin, opts.mode, opts.sandboxOrigin) && isPiiBearing("POST", undefined, body, opts.getProfile(), undefined, Object.values(session.values))) {
         session.blockedRequests.push({ url: ws.url(), method: "WEBSOCKET", at: Date.now() });
         return;
       }
