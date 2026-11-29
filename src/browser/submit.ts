@@ -134,43 +134,42 @@ export async function submitApplication(session: Session): Promise<{
   if (mode === "dry-run" && !isSandboxDestination(session, origin, url)) {
     return refuse("dry-run mode: set JOBHIRE_MODE=live to really submit");
   }
-  if (alreadyApplied(url)) return refuse("Already applied to this URL");
+  const startUrl = session.startUrl ?? url;
+  if (alreadyApplied(url) || alreadyApplied(startUrl)) return refuse("Already applied to this job");
 
-  session.approval.usedForSubmit = true;
   const frame = preferredFrame(session);
   const control = await findSubmitControl(frame);
   if (!control) return refuse("Could not find a submit control");
+  session.approval.usedForSubmit = true;
+  const title = await session.page.title().catch(() => "");
 
+  let clickError: string | undefined;
   try {
     await clickAndSettle(session, frame, control, 15_000);
   } catch (err) {
-    return { status: "refused", reason: err instanceof Error ? err.message : String(err), url: session.page.url() };
+    clickError = err instanceof Error ? err.message : String(err);
   }
 
-  let confirmationText = "";
-  try {
-    confirmationText = await session.page.mainFrame().evaluate(() => document.body?.innerText ?? "");
-  } catch {}
-  confirmationText = confirmationText.slice(0, 600);
-  const status = /thank|received|success|submitted|application (has been )?sent/i.test(confirmationText) ? "submitted" : "unknown";
+  const texts = await Promise.all(
+    [frame, ...session.page.frames().filter((f) => f !== frame)].map((f) => f.evaluate(() => document.body?.innerText ?? "").catch(() => "")),
+  );
+  const confirmationText = texts.map((t) => t.replace(/\s+/g, " ").trim()).filter(Boolean).join("\n").slice(0, 600);
+  const status = !clickError && /thank|received|success|submitted|application (has been )?sent/i.test(confirmationText) ? "submitted" : "unknown";
   const finalUrl = session.page.url();
   const values: Record<string, unknown> = {};
   for (const [fieldId, value] of Object.entries(session.values)) values[session.fieldLabels[fieldId] || fieldId] = value;
 
-  let title = "";
-  try {
-    title = await session.page.title();
-  } catch {}
   const record: ApplicationRecord = {
     id: randomUUID(),
-    url: finalUrl,
+    url: startUrl,
     title,
     status,
     mode,
     at: new Date().toISOString(),
     values,
     confirmationText,
+    note: clickError ? `click error: ${clickError}` : finalUrl !== startUrl ? `final url: ${finalUrl}` : undefined,
   };
   logApplication(record);
-  return { status, confirmationText, url: finalUrl };
+  return { status, confirmationText, url: finalUrl, ...(clickError ? { reason: clickError } : {}) };
 }

@@ -386,7 +386,12 @@ export function createServer(): McpServer {
       annotations: { readOnlyHint: true },
     },
     async ({ approvalId, waitSeconds }) => {
-      const state = waitSeconds ? await waitForApproval(approvalId, waitSeconds * 1000) : approvalState(approvalId);
+      let state: Awaited<ReturnType<typeof waitForApproval>>;
+      try {
+        state = waitSeconds ? await waitForApproval(approvalId, waitSeconds * 1000) : approvalState(approvalId);
+      } catch (e) {
+        return fail((e as Error).message);
+      }
       const hint = { approved: "Approved - call application_submit.", rejected: "The user rejected it. Ask what to change.", pending: "Still waiting for the user.", expired: "Expired - run application_review again." }[state];
       return text(`${state}. ${hint}`);
     },

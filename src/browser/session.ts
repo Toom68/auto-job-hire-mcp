@@ -15,6 +15,7 @@ export interface Session {
   blockedRequests: { url: string; method: string; at: number }[];
   lastSnapshot?: PageSnapshot;
   sandboxOrigin?: string;
+  startUrl?: string;
 }
 
 function launchHeadless(): boolean {
@@ -59,6 +60,7 @@ export class BrowserManager {
         fieldLabels: {},
         attachments: [],
         blockedRequests: [],
+        startUrl: url,
         sandboxOrigin: this.opts.sandboxOrigin(),
       };
       this.sessions.set(id, session);

@@ -23,7 +23,24 @@ function decodedVariants(body: string): string[] {
   }
 }
 
-export function isPiiBearing(method: string, contentType: string | undefined, body: string | null, profile: Profile | null): boolean {
+function urlCarriesPii(url: string, profile: Profile | null): boolean {
+  if (!profile) return false;
+  let query = "";
+  try {
+    query = new URL(url).search;
+  } catch {
+    return false;
+  }
+  if (!query) return false;
+  const variants = decodedVariants(query);
+  const email = profile.email.trim().toLowerCase();
+  if (email && variants.some((v) => v.toLowerCase().includes(email))) return true;
+  const digits = profile.phone.replace(/\D/g, "");
+  return digits.length >= 8 && variants.some((v) => v.replace(/\D/g, "").includes(digits.slice(-8)));
+}
+
+export function isPiiBearing(method: string, contentType: string | undefined, body: string | null, profile: Profile | null, url?: string): boolean {
+  if (url && urlCarriesPii(url, profile)) return true;
   const m = method.toUpperCase();
   if (m === "GET" || m === "HEAD" || m === "OPTIONS") return false;
   if (contentType?.toLowerCase().includes("multipart/")) return true;
@@ -71,7 +88,7 @@ export async function installGuard(
     }
 
     const headers = request.headers();
-    const pii = isPiiBearing(request.method(), headers["content-type"], request.postData(), opts.getProfile());
+    const pii = isPiiBearing(request.method(), headers["content-type"], request.postData(), opts.getProfile(), url);
     if (pii) {
       const approved = Boolean(
         session.approval &&
@@ -87,13 +104,21 @@ export async function installGuard(
     await route.continue();
   });
 
-  if (opts.mode === "sandbox") {
-    await context.routeWebSocket(/.*/, (ws) => {
-      if (opts.sandboxOrigin !== undefined && websocketOrigin(ws.url()) === opts.sandboxOrigin) {
-        ws.connectToServer();
-      } else {
-        void ws.close();
+  await context.routeWebSocket(/.*/, (ws) => {
+    const origin = websocketOrigin(ws.url());
+    if (opts.mode === "sandbox" && (opts.sandboxOrigin === undefined || origin !== opts.sandboxOrigin)) {
+      void ws.close();
+      return;
+    }
+    const server = ws.connectToServer();
+    ws.onMessage((message) => {
+      const body = typeof message === "string" ? message : message.toString("utf8");
+      const allowed = session.approval && origin === session.approval.origin && (opts.mode === "live" || origin === opts.sandboxOrigin);
+      if (!allowed && isPiiBearing("POST", undefined, body, opts.getProfile())) {
+        session.blockedRequests.push({ url: ws.url(), method: "WEBSOCKET", at: Date.now() });
+        return;
       }
+      server.send(message);
     });
-  }
+  });
 }
