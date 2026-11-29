@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env
+.env.*
+*.log
+.devin/mcp_config.local.json
+# never commit real personal data
+.jobhire/
+test-home/

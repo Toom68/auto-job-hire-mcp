@@ -1,0 +1,40 @@
+{
+  "name": "auto-job-hire-mcp",
+  "version": "0.1.0",
+  "description": "MCP server that lets an AI search for jobs and fill out applications on your behalf, with a human-approval gate before anything is submitted.",
+  "type": "module",
+  "bin": {
+    "auto-job-hire-mcp": "dist/index.js"
+  },
+  "main": "dist/index.js",
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js",
+    "sandbox": "tsx src/sandbox/cli.ts",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "postinstall": "playwright install chromium || true"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "mammoth": "1.13.0",
+    "playwright": "1.65.1",
+    "unpdf": "2.2.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2",
+    "vitest": "5.1.1"
+  }
+}
