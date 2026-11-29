@@ -9,7 +9,8 @@
   "main": "dist/index.js",
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=20"
@@ -21,7 +22,8 @@
     "sandbox": "tsx src/sandbox/cli.ts",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "postinstall": "playwright install chromium || true"
+    "postinstall": "playwright install chromium || true",
+    "prepare": "tsc -p tsconfig.json"
   },
   "license": "MIT",
   "dependencies": {
@@ -36,5 +38,18 @@
     "tsx": "4.23.15",
     "typescript": "7.0.2",
     "vitest": "5.1.1"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Toom68/auto-job-hire-mcp.git"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "job-search",
+    "job-application",
+    "playwright",
+    "codex",
+    "devin"
+  ]
 }

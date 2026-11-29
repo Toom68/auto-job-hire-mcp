@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "jobhire": {
+      "command": "npx",
+      "args": ["-y", "github:Toom68/auto-job-hire-mcp"],
+      "env": {
+        "JOBHIRE_MODE": "dry-run"
+      }
+    }
+  }
+}

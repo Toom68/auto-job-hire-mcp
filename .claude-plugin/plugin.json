@@ -1,0 +1,8 @@
+{
+  "name": "auto-job-hire",
+  "version": "0.1.0",
+  "description": "Search for jobs and fill out online applications with an AI, with your out-of-band approval before anything is sent.",
+  "repository": "https://github.com/Toom68/auto-job-hire-mcp",
+  "license": "MIT",
+  "keywords": ["jobs", "job-application", "mcp", "playwright"]
+}
