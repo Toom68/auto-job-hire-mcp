@@ -1,0 +1,156 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { Frame, Locator, Page } from "playwright";
+import { getConfig, isSandboxUrl } from "../config.js";
+import { alreadyApplied, logApplication } from "../store.js";
+import type { ApplicationRecord } from "../types.js";
+import type { Session } from "./session.js";
+
+function stable(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stable);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = stable((value as Record<string, unknown>)[key]);
+      if (v !== undefined) out[key] = v;
+    }
+    return out;
+  }
+  return value;
+}
+
+export function payloadHash(session: Session): string {
+  const payload = {
+    origin: new URL(session.page.url()).origin,
+    values: stable(session.values),
+    att: session.attachments.map((a) => `${a.fieldId}:${a.sha256}`).sort(),
+  };
+  return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+}
+
+function frameIndexFor(fieldId: string): number {
+  const match = /^fr(\d+)-/.exec(fieldId);
+  return match ? Number(match[1]) : 0;
+}
+
+function preferredFrame(session: Session): Frame {
+  const frames = session.page.frames();
+  const counts = new Map<number, number>();
+  for (const fieldId of Object.keys(session.values)) {
+    const index = Math.min(frameIndexFor(fieldId), Math.max(frames.length - 1, 0));
+    counts.set(index, (counts.get(index) ?? 0) + 1);
+  }
+  let best = 0;
+  let bestCount = -1;
+  for (const [index, count] of counts) {
+    if (count > bestCount) {
+      best = index;
+      bestCount = count;
+    }
+  }
+  return frames[best] ?? session.page.mainFrame();
+}
+
+async function firstVisible(frame: Frame, selector: string): Promise<Locator | null> {
+  const items = frame.locator(selector);
+  const count = await items.count().catch(() => 0);
+  for (let i = 0; i < count; i++) {
+    const item = items.nth(i);
+    const disabled = await item.evaluate((el) => el.matches(":disabled") || el.getAttribute("aria-disabled") === "true").catch(() => true);
+    if (!disabled && (await item.isVisible().catch(() => false))) return item;
+  }
+  return null;
+}
+
+async function regexSubmitButton(frame: Frame): Promise<Locator | null> {
+  const items = frame.locator("button");
+  const count = await items.count().catch(() => 0);
+  for (let i = 0; i < count; i++) {
+    const item = items.nth(i);
+    if (!(await item.isVisible().catch(() => false))) continue;
+    const text = ((await item.textContent().catch(() => "")) ?? "").replace(/\s+/g, " ").trim();
+    if (/submit|send|apply|finish|complete/i.test(text)) return item;
+  }
+  return null;
+}
+
+async function findSubmitControl(frame: Frame): Promise<Locator | null> {
+  return (
+    (await firstVisible(frame, "button[type=submit]")) ??
+    (await firstVisible(frame, "input[type=submit]")) ??
+    (await firstVisible(frame, "form button:not([type])")) ??
+    (await regexSubmitButton(frame))
+  );
+}
+
+async function waitForSettle(page: Page, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  await page.waitForLoadState("load", { timeout: timeoutMs }).catch(() => {});
+  const remaining = deadline - Date.now();
+  if (remaining > 0) await page.waitForLoadState("networkidle", { timeout: remaining }).catch(() => {});
+}
+
+function isSandboxDestination(session: Session, origin: string, url: string): boolean {
+  if (session.sandboxOrigin) return origin === session.sandboxOrigin;
+  return isSandboxUrl(url);
+}
+
+export async function submitApplication(session: Session): Promise<{
+  status: "submitted" | "unknown" | "refused";
+  reason?: string;
+  confirmationText?: string;
+  url: string;
+}> {
+  const url = session.page.url();
+  const origin = new URL(url).origin;
+  const refuse = (reason: string) => ({ status: "refused" as const, reason, url });
+
+  if (!session.approval) return refuse("No approval - run application_review first");
+  if (session.approval.payloadHash !== payloadHash(session)) return refuse("Values changed after approval - review again");
+  if (session.approval.usedForSubmit) return refuse("Approval has already been used for a submission");
+  const mode = getConfig().mode;
+  if (mode === "dry-run" && !isSandboxDestination(session, origin, url)) {
+    return refuse("dry-run mode: set JOBHIRE_MODE=live to really submit");
+  }
+  if (alreadyApplied(url)) return refuse("Already applied to this URL");
+
+  session.approval.usedForSubmit = true;
+  const pf = preferredFrame(session);
+  console.log("debug preferred", pf.url(), await pf.locator("button[type=submit]").count(), session.page.frames().map((f) => f.url()));
+  const control = await findSubmitControl(pf);
+  console.log("debug control", Boolean(control), control ? await control.textContent().catch((e) => String(e)) : "none");
+  if (!control) return refuse("Could not find a submit control");
+
+  try {
+    await control.click();
+    await waitForSettle(session.page, 15_000);
+  } catch (err) {
+    return { status: "refused", reason: err instanceof Error ? err.message : String(err), url: session.page.url() };
+  }
+
+  let confirmationText = "";
+  try {
+    confirmationText = await session.page.mainFrame().evaluate(() => document.body?.innerText ?? "");
+  } catch {}
+  confirmationText = confirmationText.slice(0, 600);
+  const status = /thank|received|success|submitted|application (has been )?sent/i.test(confirmationText) ? "submitted" : "unknown";
+  const finalUrl = session.page.url();
+  const values: Record<string, unknown> = {};
+  for (const [fieldId, value] of Object.entries(session.values)) values[session.fieldLabels[fieldId] || fieldId] = value;
+
+  let title = "";
+  try {
+    title = await session.page.title();
+  } catch {}
+  const record: ApplicationRecord = {
+    id: randomUUID(),
+    url: finalUrl,
+    title,
+    status,
+    mode,
+    at: new Date().toISOString(),
+    values,
+    confirmationText,
+  };
+  logApplication(record);
+  return { status, confirmationText, url: finalUrl };
+}
