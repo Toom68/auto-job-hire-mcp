@@ -143,7 +143,7 @@ export interface ApplicationRecord {
   url: string;
   title: string;
   company?: string;
-  status: "opened" | "reviewed" | "submitted" | "blocked" | "failed" | "closed";
+  status: "opened" | "reviewed" | "approved" | "submitted" | "unknown" | "refused" | "failed" | "closed";
   mode: Mode;
   at: string;
   values?: Record<string, unknown>;
