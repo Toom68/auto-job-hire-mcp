@@ -11,6 +11,7 @@ import { BrowserManager, type Session } from "./session.js";
 import { scanPage } from "./scan.js";
 import { clickAction, fillFields } from "./fill.js";
 import { payloadHash, submitApplication } from "./submit.js";
+import { isPiiBearing } from "./guard.js";
 
 type Posted = { path: string; method: string; contentType: string; body: string };
 
@@ -55,6 +56,12 @@ const labelForm = page(`
       <option value="friend">A friend</option>
       <option value="walked-past">Walked past</option>
     </select>
+    <label for="times">Preferred times</label>
+    <select id="times" name="times" multiple>
+      <option>Mornings</option>
+      <option>Afternoons</option>
+      <option>Evenings</option>
+    </select>
     <label for="why">Why do you want this job?</label>
     <textarea id="why" name="why" maxlength="300" required></textarea>
     <label for="resume">Resume</label>
@@ -96,6 +103,25 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       </form>`));
     return;
   }
+  if (url.pathname === "/combo") {
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end(page(`
+      <input id="suburbCombo" name="suburb" role="combobox" aria-autocomplete="list" aria-label="Suburb autocomplete">
+      <div id="comboResults" hidden>
+        <div role="option" tabindex="-1">Springfield North</div>
+        <div role="option" tabindex="-1">Springfield South</div>
+      </div>
+      <script>
+        const combo = document.getElementById("suburbCombo");
+        const results = document.getElementById("comboResults");
+        combo.addEventListener("input", () => { results.hidden = combo.value.length === 0; });
+        results.addEventListener("click", (event) => {
+          const option = event.target.closest("[role=option]");
+          if (option) { combo.value = option.textContent.trim(); results.hidden = true; }
+        });
+      </script>`));
+    return;
+  }
   if (url.pathname === "/aria") {
     res.writeHead(200, { "content-type": "text/html" });
     res.end(page(`
@@ -132,6 +158,7 @@ async function fillLabelForm(session: Session) {
       { fieldId: id("Availability"), value: ["Monday", "Wednesday"] },
       { fieldId: id("Can work weekends"), value: true },
       { fieldId: id("How did you hear about us?"), value: "friend" },
+      { fieldId: id("Preferred times"), value: ["Mornings", "Evenings"] },
       { fieldId: id("Why do you want this job?"), value: "I live nearby and can work weekends." },
       { fieldId: id("Resume"), value: "resume" },
     ],
@@ -183,6 +210,17 @@ afterAll(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
 });
 
+describe("PII detection", () => {
+  it("detects encoded profile details, phone digits and multipart bodies", () => {
+    expect(isPiiBearing("POST", "application/x-www-form-urlencoded", "email=test%40example.com", profile)).toBe(true);
+    expect(isPiiBearing("POST", "text/plain", "name=Test+Applicant", profile)).toBe(true);
+    expect(isPiiBearing("POST", "text/plain", "contact 0400-000-000", profile)).toBe(true);
+    expect(isPiiBearing("POST", "multipart/form-data; boundary=x", null, null)).toBe(true);
+    expect(isPiiBearing("GET", "application/x-www-form-urlencoded", "email=test%40example.com", profile)).toBe(false);
+    expect(isPiiBearing("POST", "application/json", '{"note":"nothing personal"}', profile)).toBe(false);
+  });
+});
+
 describe("browser scanning", () => {
   it("finds labelled fields with types, options, actions, iframe fields and warnings", async () => {
     const session = await manager.open(`${base}/label`);
@@ -232,10 +270,21 @@ describe("browser filling", () => {
     expect(fieldByLabel(snap.fields, "Availability").value).toEqual(["Monday", "Wednesday"]);
     expect(fieldByLabel(snap.fields, "Can work weekends").value).toBe(true);
     expect(fieldByLabel(snap.fields, "How did you hear about us?").value).toBe("A friend");
+    expect(fieldByLabel(snap.fields, "Preferred times").value).toEqual(["Mornings", "Evenings"]);
     expect(fieldByLabel(snap.fields, "Why do you want this job?").value).toBe("I live nearby and can work weekends.");
     expect(fieldByLabel(snap.fields, "Resume").value).toBe("resume.txt");
     expect(session.attachments).toHaveLength(1);
     expect(session.attachments[0]!.sha256).toMatch(/^[0-9a-f]{64}$/);
+  }, 60_000);
+
+  it("fills ARIA comboboxes by typing and choosing a visible option", async () => {
+    const session = await manager.open(`${base}/combo`);
+    const snap = await scanPage(session);
+    const combo = fieldByLabel(snap.fields, "Suburb autocomplete");
+    expect(combo).toMatchObject({ type: "text", options: [] });
+    const { results } = await fillFields(session, [{ fieldId: combo.id, value: "spring" }], profile);
+    expect(results[0]?.ok).toBe(true);
+    expect(await session.page.locator("#suburbCombo").inputValue()).toBe("Springfield North");
   }, 60_000);
 
   it("refuses uploads outside JOBHIRE_HOME/documents", async () => {

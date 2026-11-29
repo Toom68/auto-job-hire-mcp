@@ -263,6 +263,7 @@ export async function fillFields(
 }
 
 interface ClickCandidate {
+  frame: Frame;
   locator: Locator;
   text: string;
   submitControl: boolean;
@@ -293,7 +294,7 @@ async function findClickable(session: Session, wanted: string, partial: boolean)
       if (!meta || meta.disabled || !meta.text) continue;
       const text = meta.text.toLowerCase();
       if (partial ? text.includes(needle) : text === needle) {
-        return { locator, text: meta.text, submitControl: meta.submitControl, formHasFilled: meta.formHasFilled };
+        return { frame, locator, text: meta.text, submitControl: meta.submitControl, formHasFilled: meta.formHasFilled };
       }
     }
   }
@@ -307,6 +308,29 @@ async function waitForSettle(page: Page, timeoutMs: number): Promise<void> {
   if (remaining > 0) await page.waitForLoadState("networkidle", { timeout: remaining }).catch(() => {});
 }
 
+async function clickAndSettle(session: Session, frame: Frame, locator: Locator, timeoutMs: number): Promise<void> {
+  const controller = new AbortController();
+  const deadline = Date.now() + timeoutMs;
+  const watchNavigation = (promise: Promise<unknown>) =>
+    new Promise<boolean>((resolve) => {
+      promise.then(() => resolve(true), () => {});
+    });
+  const options = { waitUntil: "load" as const, timeout: timeoutMs, signal: controller.signal };
+  const navigations = [watchNavigation(frame.waitForNavigation(options))];
+  if (frame !== session.page.mainFrame()) navigations.push(watchNavigation(session.page.waitForNavigation(options)));
+  const navigation = Promise.race(navigations);
+  let fallbackTimer: NodeJS.Timeout | undefined;
+  const fallback = new Promise<boolean>((resolve) => {
+    fallbackTimer = setTimeout(() => resolve(false), Math.min(1_000, timeoutMs));
+  });
+  await locator.click();
+  await Promise.race([navigation, fallback]);
+  if (fallbackTimer) clearTimeout(fallbackTimer);
+  controller.abort();
+  const remaining = deadline - Date.now();
+  if (remaining > 0) await waitForSettle(session.page, remaining);
+}
+
 export async function clickAction(session: Session, text: string): Promise<{ ok: boolean; error?: string }> {
   if (!text.trim()) return { ok: false, error: "Button/link text is empty" };
   const target = (await findClickable(session, text, false)) ?? (await findClickable(session, text, true));
@@ -315,8 +339,7 @@ export async function clickAction(session: Session, text: string): Promise<{ ok:
     return { ok: false, error: "That looks like the final submit button. Use application_review then application_submit." };
   }
   try {
-    await target.locator.click();
-    await waitForSettle(session.page, 8_000);
+    await clickAndSettle(session, target.frame, target.locator, 8_000);
     return { ok: true };
   } catch (err) {
     return { ok: false, error: errMessage(err) };

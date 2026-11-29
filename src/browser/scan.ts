@@ -114,20 +114,19 @@ function scanInPage(args: { prefix: string; filledIds: string[] }): FrameScanRes
     el.removeAttribute("data-ajh-opt");
   }
 
-  const candidates: HTMLElement[] = [];
+  const controls: HTMLElement[] = [];
   for (const el of Array.from(document.querySelectorAll("input,textarea,select"))) {
-    if (!(el instanceof HTMLElement) || el.matches(":disabled")) continue;
+    if (!(el instanceof HTMLElement)) continue;
     if (el instanceof HTMLInputElement) {
       const type = el.type.toLowerCase();
       if (type === "hidden" || type === "submit" || type === "button" || type === "reset" || type === "image") continue;
-      if (type !== "file" && !h.visible(el)) continue;
-    } else if (!h.visible(el)) continue;
-    candidates.push(el);
+    }
+    controls.push(el);
   }
 
   const ordered: HTMLElement[][] = [];
   const byName = new Map<string, HTMLElement[]>();
-  for (const el of candidates) {
+  for (const el of controls) {
     const input = el instanceof HTMLInputElement ? el : undefined;
     const groupable = input && (input.type === "radio" || input.type === "checkbox") && input.name;
     if (!groupable) {
@@ -147,12 +146,17 @@ function scanInPage(args: { prefix: string; filledIds: string[] }): FrameScanRes
   const fields: FormField[] = [];
   let counter = 0;
   for (const group of ordered) {
-    const first = group[0]!;
     const id = `${args.prefix}f${++counter}`;
+    const eligible = group.filter((el) => {
+      if (el.matches(":disabled")) return false;
+      return el instanceof HTMLInputElement && el.type === "file" ? true : h.visible(el);
+    });
+    if (!eligible.length) continue;
+    const first = eligible[0]!;
     const type = h.controlType(first);
-    const isChoiceGroup = (type === "radio" || type === "checkbox") && group.length > 1;
-    const labels = group.map((el) => h.optionLabel(el));
-    group.forEach((el, i) => {
+    const isChoiceGroup = (type === "radio" || type === "checkbox") && eligible.length > 1;
+    const labels = eligible.map((el) => h.optionLabel(el));
+    eligible.forEach((el, i) => {
       el.setAttribute("data-ajh-id", id);
       if (type === "radio" || type === "checkbox") el.setAttribute("data-ajh-opt", labels[i]!);
     });
@@ -165,11 +169,11 @@ function scanInPage(args: { prefix: string; filledIds: string[] }): FrameScanRes
       if (first.multiple) value = selected.map(h.optText);
       else value = selected[0] && selected[0].value !== "" ? h.optText(selected[0]) : "";
     } else if (type === "radio") {
-      const checked = group.find((el) => el instanceof HTMLInputElement && el.checked);
+      const checked = eligible.find((el) => el instanceof HTMLInputElement && el.checked);
       value = checked ? h.optionLabel(checked) : "";
       options = labels;
     } else if (type === "checkbox" && isChoiceGroup) {
-      value = group.filter((el) => el instanceof HTMLInputElement && el.checked).map((el) => h.optionLabel(el));
+      value = eligible.filter((el) => el instanceof HTMLInputElement && el.checked).map((el) => h.optionLabel(el));
       options = labels;
     } else if (type === "checkbox") {
       value = first instanceof HTMLInputElement ? first.checked : false;
@@ -187,9 +191,9 @@ function scanInPage(args: { prefix: string; filledIds: string[] }): FrameScanRes
     fields.push({
       id,
       type,
-      label: isChoiceGroup || type === "radio" ? h.groupLabel(group) : h.baseLabel(first),
+      label: isChoiceGroup || type === "radio" ? h.groupLabel(eligible) : h.baseLabel(first),
       name: first.getAttribute("name") || undefined,
-      required: group.some((el) => el.hasAttribute("required") || el.getAttribute("aria-required") === "true"),
+      required: eligible.some((el) => el.hasAttribute("required") || el.getAttribute("aria-required") === "true"),
       placeholder: first.getAttribute("placeholder") || undefined,
       maxLength: maxLength !== undefined && Number.isFinite(maxLength) && maxLength > 0 ? maxLength : undefined,
       options,

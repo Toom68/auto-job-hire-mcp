@@ -42,7 +42,7 @@ function preferredFrame(session: Session): Frame {
   let best = 0;
   let bestCount = -1;
   for (const [index, count] of counts) {
-    if (count > bestCount) {
+    if (count > bestCount || (count === bestCount && index < best)) {
       best = index;
       bestCount = count;
     }
@@ -89,6 +89,29 @@ async function waitForSettle(page: Page, timeoutMs: number): Promise<void> {
   if (remaining > 0) await page.waitForLoadState("networkidle", { timeout: remaining }).catch(() => {});
 }
 
+async function clickAndSettle(session: Session, frame: Frame, locator: Locator, timeoutMs: number): Promise<void> {
+  const controller = new AbortController();
+  const deadline = Date.now() + timeoutMs;
+  const watchNavigation = (promise: Promise<unknown>) =>
+    new Promise<boolean>((resolve) => {
+      promise.then(() => resolve(true), () => {});
+    });
+  const options = { waitUntil: "load" as const, timeout: timeoutMs, signal: controller.signal };
+  const navigations = [watchNavigation(frame.waitForNavigation(options))];
+  if (frame !== session.page.mainFrame()) navigations.push(watchNavigation(session.page.waitForNavigation(options)));
+  const navigation = Promise.race(navigations);
+  let fallbackTimer: NodeJS.Timeout | undefined;
+  const fallback = new Promise<boolean>((resolve) => {
+    fallbackTimer = setTimeout(() => resolve(false), Math.min(1_000, timeoutMs));
+  });
+  await locator.click();
+  await Promise.race([navigation, fallback]);
+  if (fallbackTimer) clearTimeout(fallbackTimer);
+  controller.abort();
+  const remaining = deadline - Date.now();
+  if (remaining > 0) await waitForSettle(session.page, remaining);
+}
+
 function isSandboxDestination(session: Session, origin: string, url: string): boolean {
   if (session.sandboxOrigin) return origin === session.sandboxOrigin;
   return isSandboxUrl(url);
@@ -114,15 +137,12 @@ export async function submitApplication(session: Session): Promise<{
   if (alreadyApplied(url)) return refuse("Already applied to this URL");
 
   session.approval.usedForSubmit = true;
-  const pf = preferredFrame(session);
-  console.log("debug preferred", pf.url(), await pf.locator("button[type=submit]").count(), session.page.frames().map((f) => f.url()));
-  const control = await findSubmitControl(pf);
-  console.log("debug control", Boolean(control), control ? await control.textContent().catch((e) => String(e)) : "none");
+  const frame = preferredFrame(session);
+  const control = await findSubmitControl(frame);
   if (!control) return refuse("Could not find a submit control");
 
   try {
-    await control.click();
-    await waitForSettle(session.page, 15_000);
+    await clickAndSettle(session, frame, control, 15_000);
   } catch (err) {
     return { status: "refused", reason: err instanceof Error ? err.message : String(err), url: session.page.url() };
   }
