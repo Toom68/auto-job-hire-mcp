@@ -35,6 +35,7 @@ function makeSummary(overrides: Partial<ReviewSummary> = {}): ReviewSummary {
   return {
     url: "https://example.com/apply",
     origin: "https://example.com",
+    allowedOrigins: ["https://example.com"],
     title: "Test application",
     fields: [
       { label: "Name", value: "Test Applicant", consent: false },
@@ -210,5 +211,69 @@ describe("approval", () => {
     expect(session.approval).toBeUndefined();
     expect(approvalState(result.approvalId)).toBe("rejected");
     await expect(waitForApproval(result.approvalId, 1000)).resolves.toBe("rejected");
+  });
+
+  it("returns 409 for a repeated approve without resetting usedForSubmit", async () => {
+    const session = makeSession();
+    const result = await requestApproval({ session, summary: makeSummary(), screenshotPng: png() });
+
+    const first = await postDecision(result.approvalId, "approve");
+    expect(first.status).toBe(200);
+    expect(session.approval).toBeTruthy();
+    session.approval.usedForSubmit = true;
+
+    const second = await postDecision(result.approvalId, "approve");
+    expect(second.status).toBe(409);
+    expect(await second.text()).toContain("already approved");
+    expect(session.approval.usedForSubmit).toBe(true);
+  });
+
+  it("revokes a prior approval when a matching payload is rejected", async () => {
+    const session = makeSession();
+    const approved = await requestApproval({ session, summary: makeSummary(), screenshotPng: png() });
+    expect((await postDecision(approved.approvalId, "approve")).status).toBe(200);
+    expect(session.approval).toBeTruthy();
+
+    const rejected = await requestApproval({ session, summary: makeSummary(), screenshotPng: png() });
+    const response = await postDecision(rejected.approvalId, "reject");
+
+    expect(response.status).toBe(200);
+    expect(approvalState(rejected.approvalId)).toBe("rejected");
+    expect(session.approval).toBeUndefined();
+  });
+
+  it("marks older pending requests rejected when a new request is created", async () => {
+    const session = makeSession();
+    const older = await requestApproval({ session, summary: makeSummary(), screenshotPng: png() });
+    const newer = await requestApproval({ session, summary: makeSummary(), screenshotPng: png() });
+
+    expect(approvalState(older.approvalId)).toBe("rejected");
+    expect(approvalState(newer.approvalId)).toBe("pending");
+  });
+
+  it("shows additional form destinations on the approval page", async () => {
+    const summary = makeSummary({ allowedOrigins: ["https://example.com", "https://ats.example.net"] });
+    const result = await requestApproval({ session: makeSession(), summary, screenshotPng: png() });
+
+    const response = await fetch(approvalUrlForTests(result.approvalId));
+    expect(response.status).toBe(200);
+    const html = await response.text();
+    expect(html).toContain("Also sends to:");
+    expect(html).toContain("https://ats.example.net");
+  });
+
+  it("does not allow an expired approval request to be approved", async () => {
+    const session = makeSession();
+    const result = await requestApproval({ session, summary: makeSummary(), screenshotPng: png() });
+    const expiredNow = Date.now() + 31 * 60 * 1000;
+    const spy = vi.spyOn(Date, "now").mockImplementation(() => expiredNow);
+    try {
+      const response = await postDecision(result.approvalId, "approve");
+      expect(response.status).toBe(410);
+      expect(session.approval).toBeUndefined();
+      expect(approvalState(result.approvalId)).toBe("expired");
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

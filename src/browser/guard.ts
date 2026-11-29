@@ -31,7 +31,6 @@ function decodedVariants(body: string): string[] {
   return out;
 }
 
-/** Strings that identify the applicant: profile contact details plus free-text values the AI typed into forms. */
 function secretsFor(profile: Profile | null, filled: unknown[] = []): { texts: string[]; digits?: string } {
   const texts = new Set<string>();
   if (profile?.email?.trim()) texts.add(profile.email.trim().toLowerCase());
@@ -71,10 +70,9 @@ export function isPiiBearing(
   return Boolean(body && containsSecret(body, secrets));
 }
 
-/** True if the session holds a live approval covering requests to `origin`. */
 export function approvalCovers(session: Session, origin: string | undefined, mode: Mode, sandboxOrigin?: string): boolean {
   const a = session.approval;
-  if (!a || !origin || Date.now() - a.at > APPROVAL_TTL_MS) return false;
+  if (!a || !origin || Date.now() - a.at >= APPROVAL_TTL_MS) return false;
   const allowed = new Set([a.origin, ...(a.allowedOrigins ?? [])]);
   return allowed.has(origin) && (mode === "live" || (sandboxOrigin !== undefined && origin === sandboxOrigin));
 }
@@ -99,13 +97,15 @@ export async function installGuard(
     const url = request.url();
     const origin = originOf(url);
 
+    const headers = request.headers();
+    const pii = isPiiBearing(request.method(), headers["content-type"], request.postData(), opts.getProfile(), url, Object.values(session.values));
+
     if (opts.mode === "sandbox" && !specialUrl(url) && origin !== opts.sandboxOrigin) {
+      if (pii) session.blockedRequests.push({ url, method: request.method(), at: Date.now() });
       await route.abort();
       return;
     }
 
-    const headers = request.headers();
-    const pii = isPiiBearing(request.method(), headers["content-type"], request.postData(), opts.getProfile(), url, Object.values(session.values));
     if (pii && !approvalCovers(session, origin, opts.mode, opts.sandboxOrigin)) {
       session.blockedRequests.push({ url, method: request.method(), at: Date.now() });
       await route.abort();

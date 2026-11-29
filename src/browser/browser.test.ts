@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetConfig } from "../config.js";
 import { documentsDir, loadProfile, saveProfile } from "../store.js";
 import type { FormField, Profile } from "../types.js";
@@ -11,13 +11,16 @@ import { BrowserManager, type Session } from "./session.js";
 import { scanPage } from "./scan.js";
 import { clickAction, fillFields } from "./fill.js";
 import { payloadHash, submitApplication } from "./submit.js";
-import { isPiiBearing } from "./guard.js";
+import { APPROVAL_TTL_MS, approvalCovers, isPiiBearing } from "./guard.js";
 
 type Posted = { path: string; method: string; contentType: string; body: string };
 
 const posts: Posted[] = [];
+const secondPosts: Posted[] = [];
 let server: Server;
+let secondServer: Server;
 let base = "";
+let secondBase = "";
 let origin = "";
 let home = "";
 let profile: Profile;
@@ -122,6 +125,70 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       </script>`));
     return;
   }
+  if (url.pathname === "/blank") {
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end(page("<h1>Blank</h1>"));
+    return;
+  }
+  if (url.pathname === "/idsteps") {
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end(page(`
+      <form id="stepForm">
+        <label for="stepOneName">Step one name</label><input id="stepOneName" name="stepOneName">
+        <button type="button" id="replaceStep">Replace step</button>
+      </form>
+      <script>
+        document.getElementById("replaceStep").addEventListener("click", () => {
+          document.getElementById("stepForm").innerHTML = '<label for="stepTwoEmail">Step two email</label><input id="stepTwoEmail" name="email" type="email"><label for="stepTwoPhone">Step two phone</label><input id="stepTwoPhone" name="phone" type="tel">';
+        });
+      </script>`));
+    return;
+  }
+  if (url.pathname === "/navone") {
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end(page(`
+      <form>
+        <label for="pageOneName">Page one name</label><input id="pageOneName" name="pageOneName">
+      </form>
+      <a href="/navtwo">Go to page two</a>`));
+    return;
+  }
+  if (url.pathname === "/navtwo") {
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end(page(`
+      <form>
+        <label for="pageTwoEmail">Page two email</label><input id="pageTwoEmail" name="email" type="email">
+        <label for="pageTwoPhone">Page two phone</label><input id="pageTwoPhone" name="phone" type="tel">
+      </form>`));
+    return;
+  }
+  if (url.pathname === "/buttons") {
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end(page(`
+      <form method="post" action="/submit">
+        <label for="buttonFormName">Button form name</label><input id="buttonFormName" name="name">
+        <button type="submit" id="nextButton">Next</button>
+        <button type="submit">Send</button>
+        <button type="submit">Submit application</button>
+      </form>
+      <div id="nextState">not-clicked</div>
+      <script>
+        document.getElementById("nextButton").addEventListener("click", (event) => {
+          event.preventDefault();
+          document.getElementById("nextState").textContent = "next-clicked";
+        });
+      </script>`));
+    return;
+  }
+  if (url.pathname === "/cross") {
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end(page(`
+      <form method="post" action="${secondBase}/submit">
+        <label for="crossEmail">Cross origin email</label><input id="crossEmail" name="email" type="email">
+        <button type="submit">Submit application</button>
+      </form>`));
+    return;
+  }
   if (url.pathname === "/aria") {
     res.writeHead(200, { "content-type": "text/html" });
     res.end(page(`
@@ -129,6 +196,19 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       <input name="city" placeholder="Suburb or city">
       <input name="secret" type="hidden" value="skip me">
       <div class="g-recaptcha">fake captcha</div>`));
+    return;
+  }
+  res.writeHead(404, { "content-type": "text/plain" });
+  res.end("not found");
+}
+
+async function handleSecond(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const url = new URL(req.url ?? "/", "http://127.0.0.1");
+  if (req.method === "POST" && url.pathname === "/submit") {
+    const body = await readBody(req);
+    secondPosts.push({ path: url.pathname, method: req.method, contentType: String(req.headers["content-type"] ?? ""), body: body.toString("utf8") });
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end(page("<h1>Thanks Test, your application has been received</h1>"));
     return;
   }
   res.writeHead(404, { "content-type": "text/plain" });
@@ -173,9 +253,20 @@ beforeAll(async () => {
       res.end();
     });
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  secondServer = createServer((req, res) => {
+    handleSecond(req, res).catch(() => {
+      res.writeHead(500);
+      res.end();
+    });
+  });
+  await Promise.all([
+    new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve)),
+    new Promise<void>((resolve) => secondServer.listen(0, "127.0.0.1", resolve)),
+  ]);
   const address = server.address() as AddressInfo;
+  const secondAddress = secondServer.address() as AddressInfo;
   base = `http://127.0.0.1:${address.port}`;
+  secondBase = `http://127.0.0.1:${secondAddress.port}`;
   origin = base;
 });
 
@@ -186,6 +277,7 @@ beforeEach(() => {
   delete process.env.JOBHIRE_HEADLESS;
   resetConfig();
   posts.length = 0;
+  secondPosts.length = 0;
   const resumePath = path.join(documentsDir(), "resume.txt");
   fs.writeFileSync(resumePath, "Test Applicant\nFake resume content for tests.\n");
   profile = saveProfile({
@@ -202,12 +294,16 @@ afterEach(async () => {
   fs.rmSync(home, { recursive: true, force: true });
   delete process.env.JOBHIRE_HOME;
   delete process.env.JOBHIRE_MODE;
+  delete process.env.JOBHIRE_MAX_SESSIONS;
   resetConfig();
 });
 
 afterAll(async () => {
   await manager.closeAll();
-  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await Promise.all([
+    new Promise<void>((resolve) => server.close(() => resolve())),
+    new Promise<void>((resolve) => secondServer.close(() => resolve())),
+  ]);
 });
 
 describe("PII detection", () => {
@@ -219,6 +315,81 @@ describe("PII detection", () => {
     expect(isPiiBearing("GET", "application/x-www-form-urlencoded", "email=test%40example.com", profile)).toBe(false);
     expect(isPiiBearing("POST", "application/json", '{"note":"nothing personal"}', profile)).toBe(false);
   });
+
+  it("detects double-url-encoded emails in POST bodies", () => {
+    const doubleEncoded = `email=${encodeURIComponent(encodeURIComponent(profile.email))}`;
+    expect(isPiiBearing("POST", "application/x-www-form-urlencoded", doubleEncoded, profile)).toBe(true);
+  });
+
+  it("detects filled free-text values in POST bodies but not ordinary GET queries", () => {
+    const answer = "I live nearby and can start this weekend";
+    const encoded = encodeURIComponent(answer);
+    expect(isPiiBearing("POST", "application/x-www-form-urlencoded", `answer=${encoded}`, profile, undefined, [answer])).toBe(true);
+    expect(isPiiBearing("GET", undefined, null, profile, `${base}/autocomplete?q=${encoded}`, [answer])).toBe(false);
+    expect(isPiiBearing("GET", undefined, null, profile, `${base}/autocomplete?q=${encodeURIComponent(profile.email)}`, [answer])).toBe(true);
+  });
+
+  it("approvalCovers respects allowed origins, sandbox boundaries and the approval TTL", () => {
+    const session = {
+      id: "approval-unit",
+      page: null,
+      context: null,
+      createdAt: Date.now(),
+      values: {},
+      fieldLabels: {},
+      attachments: [],
+      blockedRequests: [],
+      approval: {
+        payloadHash: "hash",
+        origin,
+        allowedOrigins: [secondBase],
+        at: Date.now(),
+        usedForSubmit: false,
+      },
+    } as unknown as Session;
+
+    const fixedNow = 1_800_000_000_000;
+    const spy = vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+    try {
+      session.approval!.at = fixedNow;
+      expect(approvalCovers(session, secondBase, "sandbox", secondBase)).toBe(true);
+      expect(approvalCovers(session, secondBase, "sandbox", origin)).toBe(false);
+      expect(approvalCovers(session, "http://127.0.0.1:1", "sandbox", secondBase)).toBe(false);
+      session.approval!.allowedOrigins = [];
+      expect(approvalCovers(session, secondBase, "sandbox", secondBase)).toBe(false);
+      expect(approvalCovers(session, origin, "sandbox", origin)).toBe(true);
+      session.approval!.allowedOrigins = [secondBase];
+      session.approval!.at = fixedNow - APPROVAL_TTL_MS;
+      expect(approvalCovers(session, secondBase, "sandbox", secondBase)).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe("browser sessions", () => {
+  it("refuses to open file URLs", async () => {
+    await expect(manager.open("file:///etc/hosts")).rejects.toThrow("Only http(s) URLs can be opened");
+  });
+
+  it("reserves session slots during parallel opens and launches one chromium", async () => {
+    process.env.JOBHIRE_MAX_SESSIONS = "2";
+    resetConfig();
+    const limited = new BrowserManager({ getProfile: loadProfile, sandboxOrigin: () => origin });
+    try {
+      const opened = await Promise.allSettled(Array.from({ length: 4 }, () => limited.open(`${base}/blank`)));
+      const fulfilled = opened.filter((result): result is PromiseFulfilledResult<Session> => result.status === "fulfilled");
+      const rejected = opened.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+
+      expect(fulfilled).toHaveLength(2);
+      expect(rejected).toHaveLength(2);
+      for (const result of rejected) expect(result.reason.message).toContain("Maximum sessions open");
+      const browsers = new Set(fulfilled.map((result) => result.value.context.browser()));
+      expect(browsers.size).toBe(1);
+    } finally {
+      await limited.closeAll();
+    }
+  }, 60_000);
 });
 
 describe("browser scanning", () => {
@@ -251,6 +422,43 @@ describe("browser scanning", () => {
     expect(ariaSnap.fields.map((f) => f.label)).toEqual(expect.arrayContaining(["Applicant name", "Suburb or city"]));
     expect(ariaSnap.fields.some((f) => f.name === "secret")).toBe(false);
     expect(ariaSnap.warnings.some((w) => /captcha/i.test(w))).toBe(true);
+  }, 60_000);
+
+  it("keeps ids stable on rescan and unique when a wizard replaces the DOM", async () => {
+    const session = await manager.open(`${base}/idsteps`);
+    const first = await scanPage(session);
+    const firstIds = first.fields.map((field) => field.id);
+    expect(firstIds.length).toBeGreaterThan(0);
+
+    const repeat = await scanPage(session);
+    expect(repeat.fields.map((field) => field.id)).toEqual(firstIds);
+
+    const filled = await fillFields(session, [{ fieldId: firstIds[0]!, value: "Test Applicant" }], profile);
+    expect(filled.results[0]?.ok).toBe(true);
+    expect(await clickAction(session, "Replace step")).toEqual({ ok: true });
+
+    const second = await scanPage(session);
+    const secondIds = second.fields.map((field) => field.id);
+    expect(secondIds.length).toBeGreaterThan(0);
+    expect(new Set(secondIds).size).toBe(secondIds.length);
+    expect(secondIds.filter((id) => firstIds.includes(id))).toEqual([]);
+  }, 60_000);
+
+  it("does not reuse filled field ids after a full page navigation", async () => {
+    const session = await manager.open(`${base}/navone`);
+    const first = await scanPage(session);
+    const firstField = fieldByLabel(first.fields, "Page one name");
+    const filled = await fillFields(session, [{ fieldId: firstField.id, value: "Test Applicant" }], profile);
+    expect(filled.results[0]?.ok).toBe(true);
+    expect(Object.keys(session.values)).toContain(firstField.id);
+
+    expect(await clickAction(session, "Go to page two")).toEqual({ ok: true });
+    const second = await scanPage(session);
+    expect(second.url).toContain("/navtwo");
+    const secondIds = second.fields.map((field) => field.id);
+    expect(secondIds.length).toBeGreaterThan(0);
+    expect(new Set(secondIds).size).toBe(secondIds.length);
+    expect(secondIds.filter((id) => Object.keys(session.values).includes(id))).toEqual([]);
   }, 60_000);
 });
 
@@ -303,6 +511,33 @@ describe("browser filling", () => {
       ok: false,
       error: "That looks like the final submit button. Use application_review then application_submit.",
     });
+  }, 60_000);
+
+  it("allows a submit-type Next button but refuses submit-type final buttons in a filled form", async () => {
+    const session = await manager.open(`${base}/buttons`);
+    const snap = await scanPage(session);
+    const field = fieldByLabel(snap.fields, "Button form name");
+    const filled = await fillFields(session, [{ fieldId: field.id, value: "Test Applicant" }], profile);
+    expect(filled.results[0]?.ok).toBe(true);
+
+    expect(await clickAction(session, "Next")).toEqual({ ok: true });
+    expect(await session.page.locator("#nextState").textContent()).toBe("next-clicked");
+
+    for (const text of ["Send", "Submit application"]) {
+      expect(await clickAction(session, text)).toEqual({
+        ok: false,
+        error: "That looks like the final submit button. Use application_review then application_submit.",
+      });
+    }
+  }, 60_000);
+
+  it("clears session approval on every fill call", async () => {
+    const session = await manager.open(`${base}/blank`);
+    session.approval = { payloadHash: "hash", origin, at: Date.now(), usedForSubmit: false };
+
+    await fillFields(session, [], profile);
+
+    expect(session.approval).toBeUndefined();
   }, 60_000);
 });
 
@@ -357,5 +592,28 @@ describe("application submission", () => {
     expect(posts.at(-1)!.contentType).toContain("multipart/form-data");
     expect(posts.at(-1)!.body).toContain("test@example.com");
     expect(session.approval.usedForSubmit).toBe(true);
+  }, 60_000);
+
+  it("refuses a form post to an unapproved cross-origin destination without consuming approval", async () => {
+    const session = await manager.open(`${base}/cross`);
+    const snap = await scanPage(session);
+    const email = fieldByLabel(snap.fields, "Cross origin email");
+    const filled = await fillFields(session, [{ fieldId: email.id, value: profile.email }], profile);
+    expect(filled.results[0]?.ok).toBe(true);
+    session.approval = {
+      payloadHash: payloadHash(session),
+      origin,
+      allowedOrigins: [origin],
+      at: Date.now(),
+      usedForSubmit: false,
+    };
+
+    const result = await submitApplication(session);
+
+    expect(result.status).toBe("refused");
+    expect(result.reason).toContain(secondBase);
+    expect(result.reason).toMatch(/did not approve|blocked/i);
+    expect(session.approval.usedForSubmit).toBe(false);
+    expect(secondPosts).toHaveLength(0);
   }, 60_000);
 });

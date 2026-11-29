@@ -140,7 +140,7 @@ export async function submitApplication(session: Session): Promise<{
   const startUrl = session.startUrl ?? url;
   if (alreadyApplied(url) || alreadyApplied(startUrl)) return refuse("Already applied to this job");
 
-  if (Date.now() - session.approval.at > APPROVAL_TTL_MS) return refuse("Approval expired - review again");
+  if (Date.now() - session.approval.at >= APPROVAL_TTL_MS) return refuse("Approval expired - review again");
   const approval = session.approval;
   approval.usedForSubmit = true;
   const frame = preferredFrame(session);
